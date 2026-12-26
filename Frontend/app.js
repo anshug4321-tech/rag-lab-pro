@@ -144,6 +144,7 @@ function ensureChat(title) { let c = chat(); if (!c) { c = { id: uid(), title: t
 async function ask(q) {
   q = q.trim(); if (busy || !q) return;
   const c = ensureChat(q), my = ++run; busy = true; c.msgs.push({ r: "u", t: q }); const m = { r: "a", t: "", p: [], st: "Thinking…" }; c.msgs.push(m); ctrl = new AbortController(); drawAll();
+  setTimeout(() => { if (my == run && !m.t) { m.st = "The AI service is slow right now. Still trying…"; draw(); } }, 20000);
   const history = c.msgs.slice(0, -2).slice(-8).map((x) => ({ role: x.r == "u" ? "user" : "assistant", text: x.t }));
   try {
     await streamPost("/api/chat", { notebook_id: C.cur, question: q, history, mode: cfg.answer_mode }, (ev, d) => {
@@ -206,7 +207,7 @@ document.addEventListener("visibilitychange", () => { if (!document.hidden && C.
 /* ---------- start ---------- */
 if (C.theme) document.documentElement.dataset.theme = C.theme;
 (async () => {
-  setLang(C.lang); $("#ver").textContent = "App version 2.5"; document.title = "RAG Lab Pro v2.5";
+  setLang(C.lang); $("#ver").textContent = "App version 2.6"; document.title = "RAG Lab Pro v2.6";
   try { const h = await (await fetch("/api/health")).json(); if (!h.gemini_key_present) $("#hs").textContent = "⚠ GEMINI_API_KEY is missing on the server."; } catch (e) { /* ignore */ }
   try { cfg = await api.getSettings(); drawMode(); await loadNbs(); } catch (e) { toast(e.message); }
 })();
