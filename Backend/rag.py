@@ -76,13 +76,30 @@ def _route(nb: str, question: str, hist: str, model: str) -> tuple[str, list[str
     """One small LLM call: what does the user want, and what should we search for?"""
     prompt = (f"{ROUTER_PROMPT}\nDocument titles: {'; '.join(_active_titles(nb))[:600]}\n"
               f"Chat so far:\n{hist or '(none)'}\nMessage: {strip_control(question)}")
-    text, ti, to = llm.generate(prompt, model=model, json_mode=True)
+    text, ti, to = llm.generate(prompt, model=model, json_mode=True, timeout_ms=12_000)
     data = _parse_json(text)
     if not isinstance(data, dict):
         raise ValueError("bad router output")
     queries = [str(q).strip() for q in data.get("queries", []) if str(q).strip()][:2]
     intent = data.get("intent", "docs")
     return (intent if intent in ("chitchat", "docs", "general") else "docs"), queries or [question], ti, to
+
+
+GREET = re.compile(r"^\s*(hi+|hello+|hey+|yo|thanks?( you)?|thx|ok(ay)?|good (morning|evening|night)|bye|namaste|नमस्ते|धन्यवाद|शुक्रिया)[\s!.?,]*$", re.I)
+Q_START = re.compile(r"^\s*(what|when|where|who|whom|whose|which|why|how|is|are|can|does|do|did|will|should|क्या|कब|कहाँ|कौन|कैसे|क्यों|कितना|कितनी|कितने|kya|kab|kahan|kaun|kaise|kyun|kitna|kitni|kitne)\b", re.I)
+FOLLOW_WORDS = re.compile(r"\b(it|its|this|that|they|them|those|these|he|she|more|also|uska|iska|unka|woh|wo|yeh|ye|aur)\b|उसका|इसका|उनका|और|यह|वह", re.I)
+
+
+def _fast_route(question: str, hist: str) -> str | None:
+    """Decide WITHOUT an AI call when the case is obvious (saves 2-5 seconds). None = not sure, ask the router.
+    - greeting or thanks -> chitchat
+    - a clear question (starts with what/when/how/क्या...) that does not lean on earlier messages -> docs"""
+    q = question.strip()
+    if GREET.match(q):
+        return "chitchat"
+    if len(q.split()) >= 3 and Q_START.match(q) and not (hist and FOLLOW_WORDS.search(q)):
+        return "docs"
+    return None
 
 
 def _tag(route: str, answer: str, cited: bool) -> str:
@@ -107,15 +124,19 @@ def answer_stream(notebook_id: str, question: str, history: list[dict] | None = 
         has_docs = bool(_active_titles(notebook_id))
         route, queries = ("chat" if mode == "chat" or not has_docs else "docs"), [question]
         if has_docs and mode != "chat":
-            yield {"event": "status", "data": "Understanding your message…"}
-            try:
-                intent, queries, ti, to = _route(notebook_id, question, hist, cfg["chat_model"])
-                usage["tokens_in"] += ti
-                usage["tokens_out"] += to
-                if mode == "auto" and intent != "docs":
-                    route = "chat"
-            except (llm.LLMError, ValueError, KeyError, TypeError) as exc:
-                log.info("Router skipped: %s", type(exc).__name__)
+            fast = "docs" if mode == "docs" else _fast_route(question, hist)
+            if fast:  # obvious case: no extra AI call, so the answer starts sooner
+                route = "chat" if (mode == "auto" and fast == "chitchat") else "docs"
+            else:
+                yield {"event": "status", "data": "Understanding your message…"}
+                try:
+                    intent, queries, ti, to = _route(notebook_id, question, hist, cfg["chat_model"])
+                    usage["tokens_in"] += ti
+                    usage["tokens_out"] += to
+                    if mode == "auto" and intent != "docs":
+                        route = "chat"
+                except (llm.LLMError, ValueError, KeyError, TypeError) as exc:
+                    log.info("Router skipped: %s", type(exc).__name__)
         passages: list[dict] = []
         if route == "docs":
             yield {"event": "status", "data": "Searching your sources…"}

@@ -20,17 +20,25 @@ class LLMError(Exception):
         self.code = code
 
 
-def get_client():
-    """Create the Gemini client once. Key comes only from the environment."""
-    global _client
+try:
+    import httpx
+    _NET = (httpx.TimeoutException, httpx.TransportError)
+except ImportError:  # httpx comes with google-genai, but be safe
+    _NET = ()
+_clients: dict[int, object] = {}
+_COOL: dict[str, float] = {}  # model name -> time (monotonic) until which we skip it
+
+
+def get_client(timeout_ms: int | None = None):
+    """Create a Gemini client (one per timeout value). The key comes only from the environment."""
     if not config.GEMINI_API_KEY:
         raise LLMError("GEMINI_API_KEY is missing. Add it in Render > Environment and redeploy.")
-    if _client is None:
+    ms = timeout_ms or config.LLM_TIMEOUT_MS
+    if ms not in _clients:
         from google import genai
         from google.genai import types
-        _client = genai.Client(api_key=config.GEMINI_API_KEY,
-                               http_options=types.HttpOptions(timeout=config.LLM_TIMEOUT_MS))
-    return _client
+        _clients[ms] = genai.Client(api_key=config.GEMINI_API_KEY, http_options=types.HttpOptions(timeout=ms))
+    return _clients[ms]
 
 
 def estimate_cost(tokens_in: int, tokens_out: int) -> float:
@@ -51,6 +59,8 @@ def _friendly(exc: Exception) -> LLMError:
         return LLMError("The AI model name is not available any more. Set CHAT_MODEL in Render > Environment.", 404)
     if code == 429:
         return LLMError("Free-tier rate limit reached. Wait a minute and try again.", 429)
+    if code in (500, 503, 504) or isinstance(exc, (TimeoutError, *_NET)):
+        return LLMError("The AI service is busy right now. Please try again in a minute.", code or 503)
     return LLMError("The AI service had a problem. Please try again.", code)
 
 
@@ -76,26 +86,41 @@ def _cfg(system: str | None, json_mode: bool):
     return types.GenerateContentConfig(temperature=0.2, **kw)
 
 
+def _switchable(exc: Exception) -> bool:
+    """Errors where trying a different model can help (missing model, quota, overload, timeout)."""
+    return getattr(exc, "code", None) in (404, 429, 500, 503, 504) or isinstance(exc, (TimeoutError, *_NET))
+
+
+def _cool(name: str, exc: Exception) -> None:
+    """Skip a failing model for a while so the next requests do not wait on it again."""
+    _COOL[name] = time.monotonic() + (3600 if getattr(exc, "code", None) == 404 else 120)
+
+
 def _chain(model: str | None) -> list[str]:
-    """Model names to try, best first: the one that worked before, the requested one, then fallbacks."""
+    """Model names to try, best first. Models that failed recently go to the end."""
     want = model or config.CHAT_MODEL
-    return list(dict.fromkeys([_WORKING.get(want, want), want, *config.MODEL_FALLBACKS]))
+    names = list(dict.fromkeys([_WORKING.get(want, want), want, *config.MODEL_FALLBACKS]))
+    now = time.monotonic()
+    ok = [n for n in names if _COOL.get(n, 0) <= now]
+    return ok + [n for n in names if n not in ok]
 
 
 def generate(prompt: str, system: str | None = None, model: str | None = None,
-             json_mode: bool = False) -> tuple[str, int, int]:
-    """One-shot call. Returns (text, tokens_in, tokens_out). Tries fallback models on 404."""
-    client, last = get_client(), None
+             json_mode: bool = False, timeout_ms: int | None = None) -> tuple[str, int, int]:
+    """One-shot call. Returns (text, tokens_in, tokens_out). Moves to the next model on overload/timeout/404/429."""
+    from google.genai import errors
+    client, start, last = get_client(timeout_ms), time.monotonic(), None
     for name in _chain(model):
+        if last and time.monotonic() - start > config.LLM_BUDGET_S:
+            break
         try:
-            res = _call_with_retry(lambda n=name: client.models.generate_content(
-                model=n, contents=prompt, config=_cfg(system, json_mode)))
-        except LLMError as exc:
-            if exc.code == 404:
-                log.info("Model %s not found, trying the next one", name)
-                last = exc
+            res = client.models.generate_content(model=name, contents=prompt, config=_cfg(system, json_mode))
+        except (errors.APIError, TimeoutError, *_NET) as exc:
+            if _switchable(exc):
+                last = _friendly(exc)
+                _cool(name, exc)
                 continue
-            raise
+            raise _friendly(exc) from exc
         _WORKING[model or config.CHAT_MODEL] = name
         u = res.usage_metadata
         return (res.text or ""), int(getattr(u, "prompt_token_count", 0) or 0), int(getattr(u, "candidates_token_count", 0) or 0)
@@ -103,32 +128,29 @@ def generate(prompt: str, system: str | None = None, model: str | None = None,
 
 
 def stream(prompt: str, usage: dict, system: str | None = None, model: str | None = None) -> Iterator[str]:
-    """Yield text pieces. Fills `usage` with tokens_in/tokens_out when finished.
-    Errors can appear on the first piece, so we handle retries and model fallback around the loop."""
+    """Yield text pieces. Fills `usage` when finished. If a model fails BEFORE the first piece arrives,
+    we switch to the next model; after text has started we cannot switch, so we report the error."""
     from google.genai import errors
-    client, last = get_client(), None
+    client, start, last = get_client(), time.monotonic(), None
     for name in _chain(model):
-        for attempt in range(3):
-            started = False
-            try:
-                for part in client.models.generate_content_stream(model=name, contents=prompt, config=_cfg(system, False)):
-                    started = True
-                    if part.text:
-                        yield part.text
-                    u = part.usage_metadata
-                    if u:
-                        usage["tokens_in"] = int(getattr(u, "prompt_token_count", 0) or 0)
-                        usage["tokens_out"] = int(getattr(u, "candidates_token_count", 0) or 0)
-                _WORKING[model or config.CHAT_MODEL] = name
-                return
-            except (errors.APIError, TimeoutError) as exc:
-                code = getattr(exc, "code", None)
-                if not started and code == 404:
-                    log.info("Model %s not found, trying the next one", name)
-                    last = _friendly(exc)
-                    break
-                if not started and _is_retryable(exc) and attempt < 2:
-                    time.sleep(2 ** (attempt + 1) + random.random())
-                    continue
-                raise _friendly(exc) from exc
+        if last and time.monotonic() - start > config.LLM_BUDGET_S:
+            break
+        started = False
+        try:
+            for part in client.models.generate_content_stream(model=name, contents=prompt, config=_cfg(system, False)):
+                started = True
+                if part.text:
+                    yield part.text
+                u = part.usage_metadata
+                if u:
+                    usage["tokens_in"] = int(getattr(u, "prompt_token_count", 0) or 0)
+                    usage["tokens_out"] = int(getattr(u, "candidates_token_count", 0) or 0)
+            _WORKING[model or config.CHAT_MODEL] = name
+            return
+        except (errors.APIError, TimeoutError, *_NET) as exc:
+            if not started and _switchable(exc):
+                last = _friendly(exc)
+                _cool(name, exc)
+                continue
+            raise _friendly(exc) from exc
     raise last or LLMError("No AI model is available.")
